@@ -73,20 +73,8 @@ jobs:
           git clone --depth 1 --branch "${{ github.event.inputs.box64_ref || 'v0.3.2' }}" \
             https://github.com/ptitSeb/box64.git box64
 
-          # Bionic (libc de Android) no trae algunas funciones pthread que usa Box64.
-          # Se definen stubs que se inyectan en todos los .c con -include.
-          cat > "$GITHUB_WORKSPACE/android_compat.h" <<'EOF'
-          #ifndef ANDROID_COMPAT_H
-          #define ANDROID_COMPAT_H
-          #include <pthread.h>
-          static inline int pthread_attr_getinheritsched(const pthread_attr_t *a, int *s) { (void)a; *s = 1; return 0; }
-          static inline int pthread_attr_setinheritsched(pthread_attr_t *a, int s) { (void)a; (void)s; return 0; }
-          static inline int pthread_mutexattr_getprotocol(const pthread_mutexattr_t *a, int *p) { (void)a; *p = 0; return 0; }
-          static inline int pthread_mutexattr_setprotocol(pthread_mutexattr_t *a, int p) { (void)a; (void)p; return 0; }
-          #endif
-          EOF
-          COMPAT="-include $GITHUB_WORKSPACE/android_compat.h -Wno-error=implicit-function-declaration"
-
+          # Con android-28 Bionic ya incluye pthread_*_inheritsched/protocol y posix_spawn,
+          # así que no hace falta ningún parche de compatibilidad.
           cmake -S box64 -B box64/build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
@@ -95,7 +83,7 @@ jobs:
             -DARM_DYNAREC=ON \
             -DBAD_SIGNAL=ON \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS="${SD695_CFLAGS} ${COMPAT}" \
+            -DCMAKE_C_FLAGS="${SD695_CFLAGS}" \
             -DCMAKE_CXX_FLAGS="${SD695_CFLAGS}"
           # -k 0: sigue compilando tras un error para ver todos los fallos de una vez
           cmake --build box64/build -j"$(nproc)" -- -k 0
