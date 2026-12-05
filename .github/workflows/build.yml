@@ -4,16 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       winlator_repo:
-        description: "Repo de Winlator a compilar (puede ser tu fork)"
-        default: "brunodev85/winlator"
+        description: "Fork de Winlator CON código fuente (owner/repo)"
+        default: "StevenMXZ/Winlator-Ludashi"
       winlator_ref:
-        description: "Rama o tag"
-        default: "main"
+        description: "Rama o tag (vacío = rama por defecto del repo)"
+        required: false
+        default: ""
       box64_ref:
         description: "Tag/rama de Box64"
         default: "v0.3.2"
       turnip_url:
-        description: "(Opcional) URL de un driver Turnip .zip/.tzst para Adreno 619"
+        description: "(Opcional) URL de un driver Turnip, si no lo subiste al repo"
         required: false
         default: ""
   push:
@@ -31,14 +32,31 @@ jobs:
     timeout-minutes: 90
 
     steps:
-      - name: Checkout (este repo)
+      - name: Checkout (este repo, incluye tu driver Turnip .zip)
         uses: actions/checkout@v4
 
-      - name: Clonar Winlator
+      # El repo oficial brunodev85/winlator NO contiene el código fuente de la app
+      # (por eso no tenía gradlew). Hay que usar un fork que sí lo publique.
+      - name: Clonar Winlator (con submódulos y Git LFS)
         run: |
-          REPO="${{ github.event.inputs.winlator_repo || 'brunodev85/winlator' }}"
-          REF="${{ github.event.inputs.winlator_ref || 'main' }}"
-          git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" winlator
+          sudo apt-get update
+          sudo apt-get install -y git-lfs
+          git lfs install
+          REPO="${{ github.event.inputs.winlator_repo || 'StevenMXZ/Winlator-Ludashi' }}"
+          REF="${{ github.event.inputs.winlator_ref }}"
+          if [ -n "$REF" ]; then
+            git clone --depth 1 --branch "$REF" --recurse-submodules "https://github.com/$REPO.git" winlator
+          else
+            git clone --depth 1 --recurse-submodules "https://github.com/$REPO.git" winlator
+          fi
+          cd winlator
+          git lfs pull || true
+          echo "Contenido del repo clonado:"
+          ls -la
+          if [ ! -f gradlew ]; then
+            echo "::error::El repo '$REPO' no tiene gradlew en la raíz: no incluye el código fuente de la app. Usa un fork con código (por ejemplo StevenMXZ/Winlator-Ludashi)."
+            exit 1
+          fi
 
       - name: Instalar JDK 17
         uses: actions/setup-java@v4
@@ -62,8 +80,7 @@ jobs:
 
       - name: Dependencias del host
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build zstd python3 git tar
+          sudo apt-get install -y ninja-build zstd python3 tar
 
       # ------------------------------------------------------------------
       # Box64 compilado con DynaRec ARM64 y flags para Cortex-A78/A55
@@ -85,22 +102,21 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_FLAGS="${SD695_CFLAGS}" \
             -DCMAKE_CXX_FLAGS="${SD695_CFLAGS}"
-          # -k 0: sigue compilando tras un error para ver todos los fallos de una vez
           cmake --build box64/build -j"$(nproc)" -- -k 0
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" box64/build/box64
 
-      - name: Empaquetar Box64 (.tzst) e inyectarlo en Winlator
+      - name: Empaquetar Box64 (.tzst)
         run: |
           set -e
           VER="${{ github.event.inputs.box64_ref || 'v0.3.2' }}"
           VER="${VER#v}"
-          mkdir -p pkg/usr/local/bin
+          mkdir -p pkg/usr/local/bin dist
           cp box64/build/box64 pkg/usr/local/bin/box64
-          tar -C pkg -cf - . | zstd -19 -o "box64-${VER}-sd695.tzst"
+          tar -C pkg -cf - . | zstd -19 -o "dist/box64-${VER}-sd695.tzst"
+          # Copia opcional dentro del proyecto (la usan los forks que traen Box64 en assets)
           ASSETS=winlator/app/src/main/assets/box86_64
           mkdir -p "$ASSETS"
-          cp "box64-${VER}-sd695.tzst" "$ASSETS/"
-          # Si tu fork lee la versión desde un array/strings.xml, ajústalo aquí:
+          cp "dist/box64-${VER}-sd695.tzst" "$ASSETS/"
           echo "Box64 empaquetado: box64-${VER}-sd695.tzst"
 
       # ------------------------------------------------------------------
@@ -109,8 +125,8 @@ jobs:
       - name: Generar perfil Box64 para SD695
         run: |
           ASSETS=winlator/app/src/main/assets
-          mkdir -p "$ASSETS"
-          cat > "$ASSETS/sd695_box64.env" <<'EOF'
+          mkdir -p "$ASSETS" dist
+          cat > dist/sd695_box64.env <<'EOF'
           BOX64_DYNAREC_BIGBLOCK=1
           BOX64_DYNAREC_SAFEFLAGS=1
           BOX64_DYNAREC_FASTNAN=1
@@ -122,41 +138,56 @@ jobs:
           BOX64_AVX=0
           BOX64_LOG=0
           EOF
-          sed -i 's/^ *//' "$ASSETS/sd695_box64.env"
-
-      - name: (Opcional) Añadir driver Turnip para Adreno 619
-        if: ${{ github.event.inputs.turnip_url != '' }}
-        run: |
-          mkdir -p winlator/app/src/main/assets/graphics_driver
-          curl -L --fail "${{ github.event.inputs.turnip_url }}" \
-            -o "winlator/app/src/main/assets/graphics_driver/$(basename '${{ github.event.inputs.turnip_url }}')"
+          cp dist/sd695_box64.env "$ASSETS/sd695_box64.env"
 
       # ------------------------------------------------------------------
-      # Build del APK (solo arm64-v8a)
+      # Driver Turnip: el .zip que subiste a la raíz de tu repo
+      # ------------------------------------------------------------------
+      - name: Integrar driver Turnip
+        run: |
+          mkdir -p dist winlator/app/src/main/assets/graphics_driver
+          FOUND=0
+          for f in Turnip*.zip turnip*.zip; do
+            [ -f "$f" ] || continue
+            echo "Driver encontrado en el repo: $f"
+            cp "$f" dist/
+            cp "$f" winlator/app/src/main/assets/graphics_driver/
+            FOUND=1
+          done
+          URL="${{ github.event.inputs.turnip_url }}"
+          if [ -n "$URL" ]; then
+            F="$(basename "$URL")"
+            curl -L --fail "$URL" -o "dist/$F"
+            cp "dist/$F" winlator/app/src/main/assets/graphics_driver/
+            FOUND=1
+          fi
+          [ "$FOUND" = "1" ] || echo "No se encontró ningún driver Turnip (se omite)."
+
+      # ------------------------------------------------------------------
+      # Build del APK
       # ------------------------------------------------------------------
       - name: Compilar APK
         working-directory: winlator
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug \
-            -Pandroid.injected.build.abi=arm64-v8a \
-            -PcmakeCFlags="${SD695_CFLAGS}" \
-            --no-daemon --stacktrace
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
-      - name: Renombrar APK
+      - name: Copiar APK
         run: |
           mkdir -p dist
-          APK=$(find winlator -name "*.apk" -path "*debug*" | head -n1)
+          APK=$(find winlator -name "*.apk" -path "*ebug*" | head -n1)
+          if [ -z "$APK" ]; then APK=$(find winlator -name "*.apk" | head -n1); fi
+          echo "APK: $APK"
           cp "$APK" dist/winlator-sd695-${{ github.run_number }}.apk
 
-      - name: Subir artefacto
+      - name: Subir artefactos (APK + Box64 + Turnip)
         uses: actions/upload-artifact@v4
         with:
-          name: winlator-sd695-apk
-          path: dist/*.apk
+          name: winlator-sd695
+          path: dist/*
 
       - name: Publicar release (solo tags)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.apk
+          files: dist/*
