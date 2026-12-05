@@ -1,0 +1,153 @@
+name: Build Winlator (Wine + Box64) para Snapdragon 695
+
+on:
+  workflow_dispatch:
+    inputs:
+      winlator_repo:
+        description: "Repo de Winlator a compilar (puede ser tu fork)"
+        default: "brunodev85/winlator"
+      winlator_ref:
+        description: "Rama o tag"
+        default: "main"
+      box64_ref:
+        description: "Tag/rama de Box64"
+        default: "v0.3.2"
+      turnip_url:
+        description: "(Opcional) URL de un driver Turnip .zip/.tzst para Adreno 619"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+env:
+  NDK_VERSION: "26.3.11579264"
+  # Snapdragon 695: 2x Cortex-A78 + 6x Cortex-A55 (ARMv8.2-A, dotprod, fp16)
+  SD695_CFLAGS: "-O3 -march=armv8.2-a+dotprod+fp16 -mtune=cortex-a78 -fno-plt -pipe"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout (este repo)
+        uses: actions/checkout@v4
+
+      - name: Clonar Winlator
+        run: |
+          REPO="${{ github.event.inputs.winlator_repo || 'brunodev85/winlator' }}"
+          REF="${{ github.event.inputs.winlator_ref || 'main' }}"
+          git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" winlator
+
+      - name: Instalar JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Instalar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Instalar NDK y CMake
+        run: |
+          sdkmanager --install "ndk;${NDK_VERSION}" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Dependencias del host
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build zstd python3 git tar
+
+      # ------------------------------------------------------------------
+      # Box64 compilado con DynaRec ARM64 y flags para Cortex-A78/A55
+      # ------------------------------------------------------------------
+      - name: Compilar Box64 optimizado para SD695
+        run: |
+          git clone --depth 1 --branch "${{ github.event.inputs.box64_ref || 'v0.3.2' }}" \
+            https://github.com/ptitSeb/box64.git box64
+          cmake -S box64 -B box64/build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DANDROID=ON \
+            -DARM_DYNAREC=ON \
+            -DBAD_SIGNAL=ON \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="${SD695_CFLAGS}" \
+            -DCMAKE_CXX_FLAGS="${SD695_CFLAGS}"
+          cmake --build box64/build -j"$(nproc)"
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" box64/build/box64
+
+      - name: Empaquetar Box64 (.tzst) e inyectarlo en Winlator
+        run: |
+          set -e
+          VER="${{ github.event.inputs.box64_ref || 'v0.3.2' }}"
+          VER="${VER#v}"
+          mkdir -p pkg/usr/local/bin
+          cp box64/build/box64 pkg/usr/local/bin/box64
+          tar -C pkg -cf - . | zstd -19 -o "box64-${VER}-sd695.tzst"
+          ASSETS=winlator/app/src/main/assets/box86_64
+          mkdir -p "$ASSETS"
+          cp "box64-${VER}-sd695.tzst" "$ASSETS/"
+          # Si tu fork lee la versión desde un array/strings.xml, ajústalo aquí:
+          echo "Box64 empaquetado: box64-${VER}-sd695.tzst"
+
+      # ------------------------------------------------------------------
+      # Perfil por defecto de Box64 para SD695 (rendimiento/estabilidad)
+      # ------------------------------------------------------------------
+      - name: Generar perfil Box64 para SD695
+        run: |
+          ASSETS=winlator/app/src/main/assets
+          mkdir -p "$ASSETS"
+          cat > "$ASSETS/sd695_box64.env" <<'EOF'
+          BOX64_DYNAREC_BIGBLOCK=1
+          BOX64_DYNAREC_SAFEFLAGS=1
+          BOX64_DYNAREC_FASTNAN=1
+          BOX64_DYNAREC_FASTROUND=1
+          BOX64_DYNAREC_CALLRET=1
+          BOX64_DYNAREC_STRONGMEM=0
+          BOX64_DYNAREC_X87DOUBLE=0
+          BOX64_MMAP32=1
+          BOX64_AVX=0
+          BOX64_LOG=0
+          EOF
+          sed -i 's/^ *//' "$ASSETS/sd695_box64.env"
+
+      - name: (Opcional) Añadir driver Turnip para Adreno 619
+        if: ${{ github.event.inputs.turnip_url != '' }}
+        run: |
+          mkdir -p winlator/app/src/main/assets/graphics_driver
+          curl -L --fail "${{ github.event.inputs.turnip_url }}" \
+            -o "winlator/app/src/main/assets/graphics_driver/$(basename '${{ github.event.inputs.turnip_url }}')"
+
+      # ------------------------------------------------------------------
+      # Build del APK (solo arm64-v8a)
+      # ------------------------------------------------------------------
+      - name: Compilar APK
+        working-directory: winlator
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug \
+            -Pandroid.injected.build.abi=arm64-v8a \
+            -PcmakeCFlags="${SD695_CFLAGS}" \
+            --no-daemon --stacktrace
+
+      - name: Renombrar APK
+        run: |
+          mkdir -p dist
+          APK=$(find winlator -name "*.apk" -path "*debug*" | head -n1)
+          cp "$APK" dist/winlator-sd695-${{ github.run_number }}.apk
+
+      - name: Subir artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: winlator-sd695-apk
+          path: dist/*.apk
+
+      - name: Publicar release (solo tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.apk
