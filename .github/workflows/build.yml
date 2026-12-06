@@ -165,6 +165,19 @@ jobs:
           fi
           [ "$FOUND" = "1" ] || echo "No se encontró ningún driver Turnip (se omite)."
 
+      # El fork incluye un componente en Rust (ludashi-steam-client) que necesita
+      # el target de Android instalado en rustup.
+      - name: Instalar target Rust para Android
+        run: |
+          rustup update stable || true
+          rustup target add aarch64-linux-android
+          # Si el proyecto fija su propia toolchain (rust-toolchain / rust-toolchain.toml), instala el target también ahí
+          if [ -d winlator/app/src/main/cpp/ludashi-steam-client/rust ]; then
+            cd winlator/app/src/main/cpp/ludashi-steam-client/rust
+            rustup target add aarch64-linux-android
+            rustc --version
+          fi
+
       # ------------------------------------------------------------------
       # Build del APK
       # ------------------------------------------------------------------
