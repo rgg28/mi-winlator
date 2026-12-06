@@ -80,7 +80,9 @@ jobs:
 
       - name: Dependencias del host
         run: |
-          sudo apt-get install -y ninja-build zstd python3 tar
+          # glslang-tools aporta glslangValidator, que la app usa para compilar shaders Vulkan
+          sudo apt-get install -y ninja-build zstd python3 tar glslang-tools
+          glslangValidator --version | head -n1
 
       # ------------------------------------------------------------------
       # Box64 compilado con DynaRec ARM64 y flags para Cortex-A78/A55
